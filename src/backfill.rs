@@ -132,6 +132,70 @@ fn distinctive(title: &str) -> Vec<String> {
         .collect()
 }
 
+/// Normalise a file value for "is this path already used" comparison.
+fn normalise_file(f: &str) -> String {
+    f.replace("\\_", "_")
+        .replace('\\', "")
+        .trim()
+        .trim_start_matches('/')
+        .trim_start_matches("mnt/drive/docs/")
+        .to_string()
+}
+
+/// Does this entry describe a whole multi-volume set rather than one book?
+///
+/// `@mvbook`/`@mvcollection` are explicitly multi-volume, and an entry with a
+/// `volumes` field covers several physical books. Either way each volume is its
+/// own document with its own entry, so attaching one PDF to the parent
+/// misrepresents the set.
+fn is_container(e: &bibtex::Entry, all: &[bibtex::Entry]) -> bool {
+    if matches!(
+        e.entry_type.as_str(),
+        "mvbook" | "mvcollection" | "mvproceedings"
+    ) {
+        return true;
+    }
+    if e.get("volumes").is_some() {
+        return true;
+    }
+    // An entry that names its own `volume` is one member of a set, not the set.
+    if e.get("volume").is_some() {
+        return false;
+    }
+    // Otherwise: a title shared by numbered siblings makes this their parent.
+    let Some(t) = e.get("title") else { return false };
+    let mine = fold(t);
+    if mine.is_empty() {
+        return false;
+    }
+    let mut siblings = 0;
+    for other in all {
+        if other.key == e.key {
+            continue;
+        }
+        let Some(ot) = other.get("title") else { continue };
+        if fold(ot) == mine && other.get("volume").is_some() {
+            siblings += 1;
+        }
+    }
+    siblings >= 1
+}
+
+/// Language implied by a title, when it says so outright.
+///
+/// Kühner wrote a Greek *and* a Latin grammar with near-identical titles, and
+/// word overlap alone cannot tell them apart.
+fn title_language(title: &str) -> Option<&'static str> {
+    let t = fold(title);
+    if t.contains("griechisch") || t.contains("greek") {
+        return Some("greek");
+    }
+    if t.contains("lateinisch") || t.contains("latin") {
+        return Some("latin");
+    }
+    None
+}
+
 /// Build proposals for every queued document that plausibly equals a curated
 /// entry without a `file` field.
 ///
@@ -143,9 +207,23 @@ pub fn propose(bib: &Path, queued: &[(String, String, String)]) -> Vec<Proposal>
 
     // Only entries that lack a path can be "found" — one that has a file is
     // already linked to its document.
+    // Two exclusions, both learned from proposals that were rejected by hand:
+    //
+    //  * a container entry (`@mvbook` with `volumes`, or an entry whose title
+    //    matches its own children) describes a whole set; each volume is a
+    //    separate document and belongs to a child entry, never to the parent;
+    //  * a file already claimed by another entry must not be proposed again —
+    //    `CHLI3.pdf` belongs to `CHLI3`, not to the umbrella `Hawkins2000`.
+    let claimed: Vec<String> = entries
+        .iter()
+        .filter_map(|e| e.get("file"))
+        .map(|f| normalise_file(f))
+        .collect();
+
     let candidates: Vec<_> = entries
         .iter()
         .filter(|e| e.get("file").is_none())
+        .filter(|e| !is_container(e, &entries))
         .collect();
 
     let mut by_surname: HashMap<String, Vec<usize>> = HashMap::new();
@@ -168,8 +246,26 @@ pub fn propose(bib: &Path, queued: &[(String, String, String)]) -> Vec<Proposal>
                 let bt = e.get("title").unwrap_or("");
                 let sim = title_similarity(title, bt);
                 let dy = years(e.get("date").unwrap_or(""));
-                let gy = years(&find_year(title));
-                let _ = gy;
+
+                // A language named in the titles that disagrees means these are
+                // different books, however similar the wording: Kühner wrote a
+                // Greek grammar and a Latin one with almost the same name.
+                if let (Some(a), Some(b)) = (title_language(title), title_language(bt)) {
+                    if a != b {
+                        continue;
+                    }
+                }
+
+                // A doctoral thesis and a later article drawn from it share an
+                // author and topic but are distinct works; so are a review and
+                // the book it reviews.
+                let et = e.entry_type.as_str();
+                if matches!(et, "phdthesis" | "mastersthesis" | "thesis") && sim < 0.95 {
+                    continue;
+                }
+                if matches!(et, "review") {
+                    continue;
+                }
 
                 let mut score: i32 = 0;
                 let mut reasons = Vec::new();
@@ -212,6 +308,10 @@ pub fn propose(bib: &Path, queued: &[(String, String, String)]) -> Vec<Proposal>
             out.push(p);
         }
     }
+    // A path already attached to some entry must not be re-proposed: the
+    // document is accounted for, just under a different key.
+    out.retain(|p| !claimed.contains(&normalise_file(&p.file)));
+
     // One entry can only carry one `file`. When two documents in the corpus
     // match the same curated entry (a duplicate download), keep the better
     // score so the list has one line per entry.
@@ -574,5 +674,104 @@ mod backup {
         let _ = std::fs::remove_file(p.with_extension("bib.bak"));
         assert!(apply(&p, "A", "other.pdf").is_err());
         assert!(!p.with_extension("bib.bak").exists(), "backup made on a refusal");
+    }
+}
+
+#[cfg(test)]
+mod rejection_cases {
+    use super::*;
+
+    fn e(t: &str, k: &str) -> bibtex::Entry {
+        let mut x = bibtex::Entry::new(t, k);
+        x
+    }
+
+    #[test]
+    fn mvbook_is_a_container() {
+        let mut mv = e("mvbook", "Aufs");
+        mv.set("title", "Aufsätze zur Indoiranistik");
+        mv.set("volumes", "3");
+        let mut v1 = e("book", "AufsI");
+        v1.set("title", "Aufsätze zur Indoiranistik");
+        v1.set("volume", "1");
+        let mut v2 = e("book", "AufsII");
+        v2.set("title", "Aufsätze zur Indoiranistik");
+        v2.set("volume", "2");
+        let all = vec![mv.clone(), v1, v2];
+        assert!(is_container(&mv, &all), "@mvbook with volumes is a container");
+    }
+
+    #[test]
+    fn a_parent_of_volume_entries_is_a_container() {
+        // No volumes field, but the title is shared with numbered siblings.
+        let mut parent = e("book", "P");
+        parent.set("title", "Collected Works");
+        let mut a = e("book", "A");
+        a.set("title", "Collected Works");
+        a.set("volume", "1");
+        let mut b = e("book", "B");
+        b.set("title", "Collected Works");
+        b.set("volume", "2");
+        let all = vec![parent.clone(), a, b];
+        assert!(is_container(&parent, &all));
+    }
+
+    #[test]
+    fn an_ordinary_book_is_not_a_container() {
+        let mut b = e("book", "B");
+        b.set("title", "A History of Rome");
+        let all = vec![b.clone()];
+        assert!(!is_container(&b, &all));
+    }
+
+    #[test]
+    fn greek_and_latin_grammars_are_distinguished() {
+        assert_eq!(
+            title_language("Ausführliche Grammatik der griechischen Sprache"),
+            Some("greek")
+        );
+        assert_eq!(
+            title_language("Ausführliche Grammatik der lateinischen Sprache"),
+            Some("latin")
+        );
+        assert_ne!(
+            title_language("Ausführliche Grammatik der griechischen Sprache"),
+            title_language("Ausführliche Grammatik der lateinischen Sprache"),
+        );
+    }
+
+    #[test]
+    fn claimed_files_are_normalised_the_same_way() {
+        assert_eq!(
+            normalise_file("/mnt/drive/docs/flat/x.pdf"),
+            normalise_file("flat/x.pdf")
+        );
+        assert_eq!(normalise_file("a\\_b.pdf"), "a_b.pdf");
+    }
+}
+
+#[cfg(test)]
+mod real_bib_containers {
+    use super::*;
+    #[test]
+    fn hoffmannauf_is_treated_as_a_container() {
+        let p = std::path::Path::new("/home/caiog/proj/acad/bibliografia/biblio.bib");
+        if !p.exists() { return; }
+        let all = bibtex::read_bibliography(p).unwrap();
+        let entry = all.iter().find(|e| e.key == "HoffmannAufs");
+        if let Some(entry) = entry {
+            assert!(
+                is_container(entry, &all),
+                "HoffmannAufs (@{}) with volumes={:?} should be a container",
+                entry.entry_type, entry.get("volumes")
+            );
+            // Its children carry the files and must not be containers.
+            for k in ["HoffmannAufsI", "HoffmannAufsII", "HoffmannAufsIII"] {
+                if let Some(c) = all.iter().find(|e| e.key == k) {
+                    assert!(!is_container(c, &all), "{k} wrongly called a container");
+                    assert!(c.get("file").is_some(), "{k} should hold a file");
+                }
+            }
+        }
     }
 }
