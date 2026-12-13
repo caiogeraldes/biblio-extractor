@@ -202,6 +202,16 @@
               description = "User the service runs as.";
             };
 
+            createUser = lib.mkOption {
+              type = lib.types.bool;
+              default = true;
+              description = ''
+                Whether to declare `user` as a system account. Set this to
+                `false` when `user` names an existing human account — declaring
+                a normal user as a system user is a configuration error.
+              '';
+            };
+
             group = lib.mkOption {
               type = lib.types.str;
               default = "users";
@@ -251,7 +261,12 @@
               };
             };
 
-            users.users = lib.mkIf (cfg.user != "root") {
+            # Only create an account when the service runs as its own dedicated
+            # user. When `user` names an existing human account (the common
+            # case, so the service can write the bibliography in a home
+            # directory), declaring it again would clash with that account's
+            # own `isNormalUser` setting.
+            users.users = lib.mkIf (cfg.user != "root" && cfg.createUser) {
               ${cfg.user} = {
                 isSystemUser = true;
                 group = cfg.group;
