@@ -179,6 +179,10 @@ Behaviour worth knowing:
   entry type and any field — `venue`, `entrysubtype`, `ids`, whatever the
   document needs — is accepted verbatim. `Tab` indents two spaces and
   `Ctrl/Cmd+S` saves.
+- **`ignore` dismisses a document you will never cite.** The path is appended
+  to `<workdir>/ignored.txt` and the entry leaves the queue immediately and on
+  every future run. The file is plain text, one relative path per line, in the
+  same format `--ignore` reads, so it can be inspected or edited by hand.
 - An edit that does not parse is **refused and reported**; nothing is written.
   You cannot accidentally save a broken entry.
 - Pressing **save good** writes that entry to `--passing`. Re-saving the same

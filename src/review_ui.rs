@@ -30,21 +30,24 @@ pub struct ReviewOpts {
 
 /// Files already described by the authoritative bibliography.
 ///
-/// Matching is by normalised `file` value, because that is the one field that
-/// ties an entry to a document on disk.
-fn authoritative_paths(bib: &Path) -> HashSet<String> {
+/// Parsed with the real BibTeX reader rather than by scanning lines for
+/// `file = ...`: a hand-curated .bib can wrap a field, put it on a shared
+/// line, or use quotes instead of braces, and a line-scan silently misses
+/// those entries — which then reappear in the review queue as if uncurated.
+fn authoritative_paths(bib: &Path, root: &Path) -> HashSet<String> {
     let mut out = HashSet::new();
-    let Ok(src) = std::fs::read_to_string(bib) else {
+    let Some(entries) = bibtex::read_bibliography(bib) else {
         return out;
     };
-    for line in src.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix("file") {
-            if let Some(eq) = rest.find('=') {
-                let v = rest[eq + 1..].trim().trim_start_matches('{').trim_end_matches(',');
-                let v = v.trim().trim_end_matches('}');
+    let root = root.to_string_lossy().to_string();
+    for e in entries {
+        if let Some(f) = e.get("file") {
+            // BibTeX joins multiple attachments with ';' — a comma is an
+            // ordinary character in a filename and must not split the value.
+            for part in f.split(';') {
+                let v = normalise_path_with(part.trim().trim_matches(['{', '}']), &root);
                 if !v.is_empty() {
-                    out.insert(normalise_path(v));
+                    out.insert(v);
                 }
             }
         }
@@ -53,12 +56,66 @@ fn authoritative_paths(bib: &Path) -> HashSet<String> {
 }
 
 fn normalise_path(p: &str) -> String {
-    p.replace("\\_", "_")
+    normalise_path_with(p, "/mnt/drive/docs")
+}
+
+/// Normalise a `file` value for comparison.
+///
+/// `root` is the collection the paths are relative to: a hand-curated entry may
+/// store the path absolutely (`/mnt/drive/docs/flat/x.pdf`) while the state
+/// file always records it relative (`flat/x.pdf`). Without stripping the root,
+/// a curated document stays in the review queue forever.
+fn normalise_path_with(p: &str, root: &str) -> String {
+    let p = p
+        .replace("\\_", "_")
         .replace("\\&", "&")
         .replace('\\', "")
-        .trim_start_matches("./")
+        .trim()
+        .to_string();
+    let root = root.trim_end_matches('/');
+    let p = match p.strip_prefix(root) {
+        Some(rest) => rest.to_string(),
+        None => p,
+    };
+    p.trim_start_matches("./")
         .trim_start_matches('/')
         .to_string()
+}
+
+/// Paths the reviewer has dismissed from the UI.
+///
+/// Stored beside the state as `ignored.txt`, one relative path per line — the
+/// same format `--ignore` reads, so the two are interchangeable and the file is
+/// easy to inspect or edit by hand.
+pub fn ignored_path(workdir: &Path) -> PathBuf {
+    workdir.join("ignored.txt")
+}
+
+pub fn load_ignored(workdir: &Path) -> HashSet<String> {
+    std::fs::read_to_string(ignored_path(workdir))
+        .map(|s| {
+            s.lines()
+                .map(|l| normalise_path(l.trim()))
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Append a path to the ignore list. Idempotent: the same file ignored twice
+/// is recorded once.
+pub fn record_ignored(workdir: &Path, rel: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(workdir)?;
+    let existing = load_ignored(workdir);
+    if existing.contains(rel) {
+        return Ok(());
+    }
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(ignored_path(workdir))?;
+    writeln!(f, "{rel}")
 }
 
 /// One entry queued for the reviewer.
@@ -72,7 +129,9 @@ struct Item {
 
 fn collect(c: &ReviewOpts) -> Result<Vec<Item>> {
     let st = state::State::open(&c.workdir)?;
-    let skip = authoritative_paths(&c.authoritative);
+    let skip = authoritative_paths(&c.authoritative, &c.root);
+    // Entries dismissed through the UI, on top of anything --ignore excludes.
+    let dismissed = load_ignored(&c.workdir);
 
     // Latest entry per file: entries.jsonl is append-only.
     let mut by_file: std::collections::HashMap<String, bibtex::Entry> = Default::default();
@@ -98,6 +157,9 @@ fn collect(c: &ReviewOpts) -> Result<Vec<Item>> {
         }
         if !c.ignore.is_empty() && c.ignore.matches(&rel) {
             continue; // user will never cite this
+        }
+        if dismissed.contains(&rel) {
+            continue; // dismissed in the review UI
         }
         let Some(e) = by_file.get(&rel).cloned() else {
             continue;
@@ -228,6 +290,23 @@ fn route(
         let msg = save(body, items, c);
         return ("200 OK".to_string(), "text/plain; charset=utf-8".to_string(), msg.into_bytes());
     }
+    if let Some(rest) = path.strip_prefix("/ignore/") {
+        // Record that this document will never be cited. Appended to a list in
+        // the workdir so the decision survives restarts, and honoured by the
+        // scanner and the service as well as this queue.
+        let idx: usize = rest.parse().unwrap_or(usize::MAX);
+        if let Some(it) = items.get(idx) {
+            let rel = normalise_path(&it.rel);
+            match record_ignored(&c.workdir, &rel) {
+                Ok(()) => {
+                    println!("ignored {rel}");
+                    return txt(format!("ignored {rel}"));
+                }
+                Err(e) => return txt(format!("could not record ignore: {e}")),
+            }
+        }
+        return ("404 Not Found".to_string(), "text/plain".to_string(), b"no such entry".to_vec());
+    }
     if let Some(rest) = path.strip_prefix("/file/") {
         let idx: usize = rest.parse().unwrap_or(0);
         if let Some(it) = items.get(idx) {
@@ -293,6 +372,7 @@ fn page(idx: usize, items: &[Item], c: &ReviewOpts) -> String {
     <button onclick="go({prev})">&larr;</button>
     <button onclick="go({next})">&rarr;</button>
     <button class="good" onclick="save()">save good</button>
+    <button class="skip" onclick="dismiss()" title="never cite this document">ignore</button>
     <span id="msg"></span>
   </div>
   <div class="meta">conf {conf} &middot; {rel}<a href="/open/{i}" target="_blank">open in viewer</a></div>
@@ -312,6 +392,20 @@ document.getElementById('editor').addEventListener('keydown',function(e){{
   // Ctrl/Cmd+S saves, like an editor.
   if((e.ctrlKey||e.metaKey) && e.key==='s'){{ e.preventDefault(); save(); }}
 }});
+async function dismiss(){{
+  const msg=document.getElementById('msg');
+  msg.textContent='ignoring…'; msg.style.color='#666';
+  try{{
+    const r=await fetch('/ignore/{i}',{{method:'POST'}});
+    const out=await r.text();
+    if(r.ok && out.startsWith('ignored')){{
+      msg.style.color='#1a7f37'; msg.textContent=out;
+      setTimeout(()=>{{location='/entry/'+{next};}},150);
+    }} else {{
+      msg.style.color='#b00'; msg.textContent=out;
+    }}
+  }}catch(e){{ msg.style.color='#b00'; msg.textContent='ignore failed: '+e; }}
+}}
 async function save(){{
   const msg=document.getElementById('msg');
   const src=document.getElementById('editor').value;
@@ -496,9 +590,48 @@ mod tests {
     fn curated_paths_are_extracted_from_bib() {
         let tmp = std::env::temp_dir().join("auth_test.bib");
         std::fs::write(&tmp, "@book{K,\n  file = {flat/a.pdf},\n  title = {T},\n}\n").unwrap();
-        let s = authoritative_paths(&tmp);
+        let s = authoritative_paths(&tmp, Path::new("/mnt/drive/docs"));
         assert!(s.contains("flat/a.pdf"), "got {s:?}");
         assert_eq!(s.len(), 1);
+    }
+
+    #[test]
+    fn absolute_paths_match_relative_ones() {
+        // A curated entry may store the path absolutely; the state file always
+        // records it relative. Both must normalise to the same key, or the
+        // document stays in the review queue despite being hand-added.
+        let root = Path::new("/mnt/drive/docs");
+        assert_eq!(
+            normalise_path_with("/mnt/drive/docs/flat/x.pdf", "/mnt/drive/docs"),
+            "flat/x.pdf"
+        );
+        assert_eq!(normalise_path_with("flat/x.pdf", "/mnt/drive/docs"), "flat/x.pdf");
+
+        let tmp = std::env::temp_dir().join("auth_abs.bib");
+        std::fs::write(
+            &tmp,
+            "@book{K,\n  file = {/mnt/drive/docs/flat/x.pdf},\n}\n",
+        )
+        .unwrap();
+        let s = authoritative_paths(&tmp, root);
+        assert!(s.contains("flat/x.pdf"), "absolute path not matched: {s:?}");
+    }
+
+    #[test]
+    fn commas_in_filenames_are_not_separators() {
+        // BibTeX separates multiple files with ';'. Splitting on ',' would
+        // shred names like "Dahl, Eynstein. Time, Tense.pdf".
+        let tmp = std::env::temp_dir().join("auth_comma.bib");
+        std::fs::write(
+            &tmp,
+            "@book{K,\n  file = {ling/x/Dahl, Eynstein. Time, Tense.pdf},\n}\n",
+        )
+        .unwrap();
+        let s = authoritative_paths(&tmp, Path::new("/mnt/drive/docs"));
+        assert!(
+            s.contains("ling/x/Dahl, Eynstein. Time, Tense.pdf"),
+            "comma broke the path: {s:?}"
+        );
     }
 
     #[test]
@@ -574,5 +707,82 @@ mod tests {
             }
         }
         out
+    }
+}
+
+
+
+
+
+
+
+#[cfg(test)]
+mod ignore_tests {
+    use super::*;
+
+    fn opts(name: &str) -> ReviewOpts {
+        let base = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        ReviewOpts {
+            root: base.clone(),
+            workdir: base.clone(),
+            authoritative: base.join("none.bib"),
+            passing: base.join("passing.bib"),
+            port: 0,
+            ignore: crate::ignore::Ignore::default(),
+        }
+    }
+
+    #[test]
+    fn ignoring_a_file_records_it_once() {
+        let c = opts("rvignore");
+        record_ignored(&c.workdir, "flat/a.pdf").unwrap();
+        record_ignored(&c.workdir, "flat/a.pdf").unwrap(); // idempotent
+        record_ignored(&c.workdir, "flat/b.pdf").unwrap();
+
+        let text = std::fs::read_to_string(ignored_path(&c.workdir)).unwrap();
+        assert_eq!(text.lines().count(), 2, "duplicate not collapsed:\n{text}");
+        let set = load_ignored(&c.workdir);
+        assert!(set.contains("flat/a.pdf") && set.contains("flat/b.pdf"));
+    }
+
+    #[test]
+    fn ignored_files_leave_the_queue() {
+        let c = opts("rvignoreq");
+        // One state record and one entry, so the file would otherwise queue.
+        std::fs::write(
+            c.workdir.join("state.jsonl"),
+            r#"{"path":"/mnt/drive/docs/flat/a.pdf","rel_path":"flat/a.pdf","size":1,"mtime":0,"fingerprint":"x","ext":"pdf","citekey":"A","confidence":10,"needs_review":true,"processed_at":0,"provenance":[],"doi":null,"isbn":null,"error":null}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            c.workdir.join("entries.jsonl"),
+            r#"{"key":"A","entry_type":"book","fields":{"file":"flat/a.pdf","title":"T"},"provenance":[],"confidence":10}"#,
+        )
+        .unwrap();
+
+        assert_eq!(collect(&c).unwrap().len(), 1, "should queue initially");
+        record_ignored(&c.workdir, "flat/a.pdf").unwrap();
+        assert_eq!(collect(&c).unwrap().len(), 0, "ignored file still queued");
+    }
+
+    #[test]
+    fn ignore_button_is_on_the_page() {
+        let c = opts("rvignoreui");
+        let mut e = bibtex::Entry::new("book", "K");
+        e.set("title", "T");
+        e.set("file", "flat/a.pdf");
+        let it = Item {
+            key: "K".into(),
+            entry: e,
+            abs: PathBuf::from("/tmp/x.pdf"),
+            rel: "flat/a.pdf".into(),
+            confidence: 1,
+        };
+        let html = page(0, &[it], &c);
+        assert!(html.contains("dismiss()"), "no ignore handler");
+        assert!(html.contains("ignore</button>"), "no ignore button");
+        assert!(html.contains("fetch('/ignore/0'"), "ignore route not wired");
     }
 }
