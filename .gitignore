@@ -1,0 +1,34 @@
+# ---- Rust / Nix build artefacts ----
+/target
+/result
+/result-*
+
+# ---- Generated output ----
+# Text dumps and per-file jsonl from indexing a corpus. Large, machine-specific,
+# and reproducible from the source documents.
+/output/
+# A scan's .bib is a build product, not source. Keep sample fixtures in a
+# dedicated directory if one is ever needed for a test.
+/check.bib
+*.bib.rejected
+*.skipped
+*.bib.tmp
+check.log
+failures.log
+/passing.bib
+
+# Per-.bib state directory: append-only logs and the network cache.
+*.bib.d/
+
+# The ignore file is personal; ship an example instead.
+/biblio-ignore.txt
+
+# ---- Editor / OS noise ----
+*.swp
+*.swo
+*~
+.DS_Store
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
