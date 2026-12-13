@@ -129,7 +129,13 @@ struct Item {
 
 fn collect(c: &ReviewOpts) -> Result<Vec<Item>> {
     let st = state::State::open(&c.workdir)?;
-    let skip = authoritative_paths(&c.authoritative, &c.root);
+    // Two sources of "already settled": the hand-curated bibliography, and the
+    // entries this UI has already approved. Both must leave the queue, or an
+    // approved entry comes straight back on the next run.
+    let mut skip = authoritative_paths(&c.authoritative, &c.root);
+    if c.passing.exists() {
+        skip.extend(authoritative_paths(&c.passing, &c.root));
+    }
     // Entries dismissed through the UI, on top of anything --ignore excludes.
     let dismissed = load_ignored(&c.workdir);
 
@@ -256,6 +262,16 @@ pub fn run(c: &ReviewOpts) -> Result<()> {
         let method = parts.next().unwrap_or("GET");
         let path = parts.next().unwrap_or("/");
 
+        // Recompute the queue per request so an entry that was just saved or
+        // ignored disappears without restarting the server. The work is a few
+        // file reads; correctness matters more than the savings here.
+        let items = match collect(c) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("cannot rebuild queue: {e:#}");
+                continue;
+            }
+        };
         let (status, ctype, payload) = route(method, path, &body, &items, c);
         let head = format!(
             "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
@@ -784,5 +800,66 @@ mod ignore_tests {
         assert!(html.contains("dismiss()"), "no ignore handler");
         assert!(html.contains("ignore</button>"), "no ignore button");
         assert!(html.contains("fetch('/ignore/0'"), "ignore route not wired");
+    }
+}
+
+#[cfg(test)]
+mod passing_tests {
+    use super::*;
+
+    #[test]
+    fn approved_entries_leave_the_queue() {
+        let base = std::env::temp_dir().join("rvpassing");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // A document that would otherwise queue...
+        std::fs::write(
+            base.join("state.jsonl"),
+            r#"{"path":"/mnt/drive/docs/flat/a.pdf","rel_path":"flat/a.pdf","size":1,"mtime":0,"fingerprint":"x","ext":"pdf","citekey":"A","confidence":10,"needs_review":true,"processed_at":0,"provenance":[],"doi":null,"isbn":null,"error":null}"#,
+        ).unwrap();
+        std::fs::write(
+            base.join("entries.jsonl"),
+            r#"{"key":"A","entry_type":"book","fields":{"file":"flat/a.pdf","title":"T"},"provenance":[],"confidence":10}"#,
+        ).unwrap();
+
+        let opts = ReviewOpts {
+            root: base.clone(),
+            workdir: base.clone(),
+            authoritative: base.join("none.bib"),
+            passing: base.join("passing.bib"),
+            port: 0,
+            ignore: crate::ignore::Ignore::default(),
+        };
+
+        assert_eq!(collect(&opts).unwrap().len(), 1, "should queue before approval");
+
+        // ...and the same path, now approved into passing.bib.
+        std::fs::write(
+            base.join("passing.bib"),
+            "@book{A,\n  file = {flat/a.pdf},\n  title = {T},\n}\n",
+        ).unwrap();
+
+        assert_eq!(
+            collect(&opts).unwrap().len(),
+            0,
+            "approved entry still queued"
+        );
+    }
+
+    #[test]
+    fn missing_passing_file_is_harmless() {
+        let base = std::env::temp_dir().join("rvnopassing");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let opts = ReviewOpts {
+            root: base.clone(),
+            workdir: base.clone(),
+            authoritative: base.join("none.bib"),
+            passing: base.join("does-not-exist.bib"),
+            port: 0,
+            ignore: crate::ignore::Ignore::default(),
+        };
+        assert!(collect(&opts).is_ok());
     }
 }
