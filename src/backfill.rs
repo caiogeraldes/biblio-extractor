@@ -234,25 +234,153 @@ fn find_year(s: &str) -> String {
         .to_string()
 }
 
-/// Attach a `file` path to a curated entry and rewrite the bibliography.
+/// Attach a `file` path to a curated entry, editing the file in place.
+///
+/// This deliberately does not go through `write_bibliography`: re-rendering
+/// drops the `@string` block, the field-name padding and the field order, which
+/// is unacceptable in a hand-maintained bibliography. Instead the single entry
+/// is rewritten inside the original text and everything else is left byte-for-byte
+/// alone.
 ///
 /// Refuses if the entry already has a different `file`, so a mistaken merge
 /// cannot overwrite real data.
 pub fn apply(bib: &Path, key: &str, file: &str) -> anyhow::Result<()> {
-    let mut entries = bibtex::read_bibliography(bib)
-        .ok_or_else(|| anyhow::anyhow!("cannot parse {}", bib.display()))?;
-    let Some(e) = entries.iter_mut().find(|e| e.key == key) else {
-        anyhow::bail!("no entry {key} in {}", bib.display());
-    };
-    if let Some(existing) = e.get("file") {
+    let src = std::fs::read_to_string(bib)?;
+
+    let (start, end) = find_entry_span(&src, key)
+        .ok_or_else(|| anyhow::anyhow!("no entry {key} in {}", bib.display()))?;
+    let block = &src[start..end];
+
+    // A `file` that differs from the proposal is somebody's real data.
+    if let Some(existing) = existing_field(block, "file") {
         if existing != file {
             anyhow::bail!("{key} already has file = {existing}; refusing to overwrite");
         }
         return Ok(());
     }
-    e.set("file", file);
-    entries.sort_by(|a, b| a.key.to_lowercase().cmp(&b.key.to_lowercase()));
-    bibtex::write_bibliography(bib, &entries)
+
+    let updated = insert_field(block, "file", file);
+    let mut out = String::with_capacity(src.len() + updated.len());
+    out.push_str(&src[..start]);
+    out.push_str(&updated);
+    out.push_str(&src[end..]);
+
+    // Never write something the parser cannot read back.
+    if bibtex::read_bibliography_str(&out).is_none() {
+        anyhow::bail!("edit would make {} unparseable; nothing written", bib.display());
+    }
+    let tmp = bib.with_extension("bib.tmp");
+    std::fs::write(&tmp, out)?;
+    std::fs::rename(&tmp, bib)?;
+    Ok(())
+}
+
+/// Byte span of the `@type{key, ... }` block for `key`.
+fn find_entry_span(src: &str, key: &str) -> Option<(usize, usize)> {
+    let mut from = 0;
+    while let Some(at) = src[from..].find('@') {
+        let abs = from + at;
+        let rest = &src[abs..];
+        // Skip @string / @comment / @preamble.
+        let head: String = rest[1..].chars().take_while(|c| c.is_alphabetic()).collect();
+        if matches!(head.to_lowercase().as_str(), "string" | "comment" | "preamble") {
+            from = abs + 1;
+            continue;
+        }
+        let Some(brace) = rest.find('{') else { break };
+        let key_start = abs + brace + 1;
+        let key_end = src[key_start..].find(',').map(|i| key_start + i)?;
+        if src[key_start..key_end].trim() == key {
+            // Walk to the matching close brace.
+            let mut depth = 0i32;
+            let mut i = abs + brace;
+            for (off, ch) in src[abs + brace..].char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            i = abs + brace + off + 1;
+                            return Some((abs, i));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let _ = i;
+            return None;
+        }
+        // Move past this entry.
+        let mut depth = 0i32;
+        for (off, ch) in src[abs + brace..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        from = abs + brace + off + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if from <= abs {
+            from = abs + 1;
+        }
+    }
+    None
+}
+
+/// Value of a field inside one entry block, if present.
+fn existing_field(block: &str, name: &str) -> Option<String> {
+    for line in block.lines() {
+        let t = line.trim();
+        let Some(rest) = t.strip_prefix(name) else { continue };
+        let rest = rest.trim_start();
+        let Some(v) = rest.strip_prefix('=') else { continue };
+        let v = v.trim().trim_end_matches(',').trim();
+        let v = v.trim_start_matches('{').trim_end_matches('}');
+        return Some(v.to_string());
+    }
+    None
+}
+
+/// Insert `name = {value},` into an entry block, matching the file's own style.
+///
+/// Placed before the closing brace and padded to the same column as the other
+/// field names, so a hand-formatted bibliography keeps its shape.
+fn insert_field(block: &str, name: &str, value: &str) -> String {
+    // Learn the padding and indent from an existing line.
+    let mut indent = "  ".to_string();
+    let mut width = 14usize;
+    for line in block.lines() {
+        let t = line.trim_start();
+        if let Some(eq) = t.find('=') {
+            if t.starts_with('@') || t.starts_with('}') || t.starts_with('%') {
+                continue;
+            }
+            let lead = line.len() - t.len();
+            indent = line[..lead].to_string();
+            let fname = t[..eq].trim_end();
+            if fname.chars().all(|c| c.is_alphanumeric() || c == '-') && !fname.is_empty() {
+                width = eq;
+                break;
+            }
+        }
+    }
+    let pad = width.saturating_sub(name.len()).max(1);
+    let line = format!("{indent}{name}{}= {{{value}}},\n", " ".repeat(pad));
+
+    // Insert before the final closing brace.
+    match block.rfind('}') {
+        Some(i) => {
+            let (head, tail) = block.split_at(i);
+            let head = head.trim_end_matches('\n');
+            format!("{head}\n{line}{tail}")
+        }
+        None => format!("{block}\n{line}"),
+    }
 }
 
 #[cfg(test)]
@@ -306,7 +434,10 @@ mod tests {
         std::fs::write(&tmp, "@book{A,\n  title = {T},\n}\n").unwrap();
         apply(&tmp, "A", "flat/a.pdf").unwrap();
         let after = std::fs::read_to_string(&tmp).unwrap();
-        assert!(after.contains("file = {flat/a.pdf}"), "{after}");
+        // Padded to line up with the other field names in this block.
+        assert!(after.contains("file  = {flat/a.pdf}"), "{after}");
+        let parsed = bibtex::read_bibliography(&tmp).unwrap();
+        assert_eq!(parsed[0].get("file"), Some("flat/a.pdf"));
     }
 }
 
@@ -324,5 +455,64 @@ mod similarity_bounds {
             "The Book of Why: A new Science of Cause and Effect",
         );
         assert!(exact <= 1.0 && exact > 0.7, "{exact}");
+    }
+}
+
+#[cfg(test)]
+mod in_place {
+    use super::*;
+
+    const SAMPLE: &str = "@string{cup = {Cambridge University Press}}\n@string{oup = {Oxford University Press}}\n\n@book{AbregBailly1a,\n  author        = {Anatole Bailly},\n  date          = {1901},\n  title         = {Abrégé du Dictionnaire},\n  publisher     = {Hachette},\n}\n@book{Adams1982,\n  author        = {J. N. Adams},\n  date          = {1982},\n  file          = {flat/1982_Adams.pdf},\n  title         = {The Latin Sexual Vocabulary},\n}\n";
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(name);
+        std::fs::write(&p, SAMPLE).unwrap();
+        p
+    }
+
+    #[test]
+    fn keeps_string_block_padding_and_order() {
+        let p = tmp("inplace_style.bib");
+        apply(&p, "AbregBailly1a", "flat/bailly.pdf").unwrap();
+        let out = std::fs::read_to_string(&p).unwrap();
+
+        // The @string definitions must survive: biblio.bib depends on them.
+        assert!(out.contains("@string{cup = {Cambridge University Press}}"), "lost @string");
+        assert!(out.contains("@string{oup = {Oxford University Press}}"), "lost @string");
+
+        // Field padding must match the file's own style.
+        assert!(out.contains("  author        = {Anatole Bailly}"), "padding changed:\n{out}");
+
+        // The new field is padded to the same column, not glued to the name.
+        assert!(out.contains("  file          = {flat/bailly.pdf}"), "bad padding:\n{out}");
+
+        // Existing field order is untouched.
+        let t = out.find("title         = {Abrégé").unwrap();
+        let pubr = out.find("publisher     = {Hachette}").unwrap();
+        assert!(t < pubr, "field order changed");
+
+        // The other entry is untouched entirely.
+        assert!(out.contains("  file          = {flat/1982_Adams.pdf}"));
+
+        // And it still parses.
+        assert!(bibtex::read_bibliography_str(&out).is_some());
+    }
+
+    #[test]
+    fn refuses_to_touch_an_entry_that_already_has_a_file() {
+        let p = tmp("inplace_guard.bib");
+        let before = std::fs::read_to_string(&p).unwrap();
+        let err = apply(&p, "Adams1982", "flat/other.pdf").unwrap_err().to_string();
+        assert!(err.contains("refusing to overwrite"), "{err}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), before, "file changed on refusal");
+    }
+
+    #[test]
+    fn really_adds_the_field() {
+        let p = tmp("inplace_add.bib");
+        apply(&p, "AbregBailly1a", "flat/bailly.pdf").unwrap();
+        let parsed = bibtex::read_bibliography(&p).unwrap();
+        let e = parsed.iter().find(|e| e.key == "AbregBailly1a").unwrap();
+        assert_eq!(e.get("file"), Some("flat/bailly.pdf"));
     }
 }
