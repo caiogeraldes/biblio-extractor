@@ -153,6 +153,9 @@ enum Cmd {
         /// Accept every proposal at or above this score without asking
         #[arg(long, default_value_t = 92)]
         yes_at: u8,
+        /// Lowest score worth showing. Lower catches more, with more noise
+        #[arg(long, default_value_t = 55)]
+        floor: u8,
         /// Only show proposals, change nothing
         #[arg(long)]
         dry_run: bool,
@@ -285,7 +288,7 @@ fn main() -> Result<()> {
             )?;
             serve::run(cfg)
         }
-        Cmd::Backfill { yes_at, dry_run } => backfill_cmd(&ctx, *yes_at, *dry_run),
+        Cmd::Backfill { yes_at, floor, dry_run } => backfill_cmd(&ctx, *yes_at, *floor, *dry_run),
         Cmd::DumpText => dump_text(&ctx),
         Cmd::Evaluate => evaluate(&ctx),
     }
@@ -365,7 +368,7 @@ fn evaluate(c: &Ctx) -> Result<()> {
 /// then walks the proposals one at a time. Nothing is written without a `y`
 /// (or a score at or above `--yes-at`), because a wrong merge attaches a
 /// citation to the wrong document and is easy to miss later.
-fn backfill_cmd(c: &Ctx, yes_at: u8, dry_run: bool) -> Result<()> {
+fn backfill_cmd(c: &Ctx, yes_at: u8, floor: u8, dry_run: bool) -> Result<()> {
     let p = c.workdir.join("entries.jsonl");
     if !p.exists() {
         anyhow::bail!(
@@ -399,7 +402,7 @@ fn backfill_cmd(c: &Ctx, yes_at: u8, dry_run: bool) -> Result<()> {
     if !bib.exists() {
         anyhow::bail!("{} does not exist", bib.display());
     }
-    let props = backfill::propose(&bib, &queued);
+    let props = backfill::propose(&bib, &queued, floor);
     if props.is_empty() {
         println!(
             "no proposals — every queued document looks unrelated to the path-less entries in {}",

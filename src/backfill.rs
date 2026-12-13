@@ -114,7 +114,23 @@ fn title_similarity(a: &str, b: &str) -> f32 {
     }
     let common = wa.iter().filter(|w| wb.contains(w)).count();
     // Dice coefficient over the two word sets.
-    ((2.0 * common as f32) / ((wa.len() + wb.len()) as f32)).min(1.0)
+    let dice = (2.0 * common as f32) / ((wa.len() + wb.len()) as f32);
+    // Containment: when one title is the other plus a subtitle, every word of
+    // the shorter one appears in the longer. "Luwian Identities" against
+    // "Luwian Identities: Culture, Language and Religion…" is a match, but Dice
+    // scores it 0.4 because the long title adds seven words.
+    //
+    // Counted over *distinctive* words only: two unrelated titles still share
+    // "of" and "the", and a short one would otherwise score a perfect match.
+    let da: Vec<&str> = wa.iter().copied().filter(|w| !STOP.contains(w)).collect();
+    let db: Vec<&str> = wb.iter().copied().filter(|w| !STOP.contains(w)).collect();
+    let containment = if da.is_empty() || db.is_empty() {
+        0.0
+    } else {
+        let shared = da.iter().filter(|w| db.contains(w)).count();
+        (shared as f32) / (da.len().min(db.len()) as f32)
+    };
+    (dice.max(containment)).min(1.0)
 }
 
 /// Title words that say nothing about which work it is.
@@ -200,7 +216,7 @@ fn title_language(title: &str) -> Option<&'static str> {
 /// entry without a `file` field.
 ///
 /// `queued` is (relative path, Title, Author) as found in the review queue.
-pub fn propose(bib: &Path, queued: &[(String, String, String)]) -> Vec<Proposal> {
+pub fn propose(bib: &Path, queued: &[(String, String, String)], floor: u8) -> Vec<Proposal> {
     let Some(entries) = bibtex::read_bibliography(bib) else {
         return Vec::new();
     };
@@ -292,7 +308,7 @@ pub fn propose(bib: &Path, queued: &[(String, String, String)]) -> Vec<Proposal>
                     reasons.push(format!("entry dated {}", dy[0]));
                 }
                 let score = score.clamp(0, 100) as u8;
-                if score >= 55 && best.as_ref().map(|b| score > b.score).unwrap_or(true) {
+                if score >= floor && best.as_ref().map(|b| score > b.score).unwrap_or(true) {
                     best = Some(Proposal {
                         key: e.key.clone(),
                         file: file.clone(),
