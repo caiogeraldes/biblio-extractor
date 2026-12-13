@@ -39,8 +39,6 @@
             nativeBuildInputs = with pkgs; [
               pkg-config
               makeWrapper
-              cmake
-              perl
             ];
 
             # `zstd-sys` refuses to build without libzstd on PKG_CONFIG_PATH.

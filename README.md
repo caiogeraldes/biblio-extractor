@@ -153,12 +153,12 @@ above when it finishes.
 ## Reviewing what was generated
 
 `scan` produces entries you should not trust blindly. `review` walks them one at
-a time in a local web UI: the document on the left, an editable form on the
-right.
+a time in a local web UI: the document on the left, its BibLaTeX source on the
+right, editable in place.
 
 ```bash
 biblio-extractor /mnt/drive/docs ./docs.bib review
-# 104 entries to review
+# 2557 entries to review
 # open http://127.0.0.1:8777/ in a browser
 ```
 

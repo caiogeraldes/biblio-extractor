@@ -234,6 +234,24 @@ fn find_year(s: &str) -> String {
         .to_string()
 }
 
+/// Is this path inside a git work tree with uncommitted changes?
+///
+/// A dirty bibliography means there are edits not yet in version control; the
+/// backup covers that, but the caller is told so it can be mentioned.
+pub fn git_dirty(path: &Path) -> bool {
+    let Some(dir) = path.parent() else { return false };
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["status", "--porcelain", "--"])
+        .arg(path.file_name().unwrap_or_default())
+        .output();
+    match out {
+        Ok(o) => !o.stdout.is_empty(),
+        Err(_) => false, // no git installed: nothing to report
+    }
+}
+
 /// Attach a `file` path to a curated entry, editing the file in place.
 ///
 /// This deliberately does not go through `write_bibliography`: re-rendering
@@ -269,6 +287,13 @@ pub fn apply(bib: &Path, key: &str, file: &str) -> anyhow::Result<()> {
     if bibtex::read_bibliography_str(&out).is_none() {
         anyhow::bail!("edit would make {} unparseable; nothing written", bib.display());
     }
+
+    // Keep the previous file. A .bib is often the product of years of manual
+    // work, and editing it in place is not reversible otherwise.
+    let backup = bib.with_extension("bib.bak");
+    std::fs::copy(bib, &backup)
+        .map_err(|e| anyhow::anyhow!("cannot back up to {}: {e}", backup.display()))?;
+
     let tmp = bib.with_extension("bib.tmp");
     std::fs::write(&tmp, out)?;
     std::fs::rename(&tmp, bib)?;
@@ -514,5 +539,40 @@ mod in_place {
         let parsed = bibtex::read_bibliography(&p).unwrap();
         let e = parsed.iter().find(|e| e.key == "AbregBailly1a").unwrap();
         assert_eq!(e.get("file"), Some("flat/bailly.pdf"));
+    }
+}
+
+#[cfg(test)]
+mod backup {
+    use super::*;
+
+    #[test]
+    fn writes_a_backup_before_editing() {
+        let p = std::env::temp_dir().join("backup_check.bib");
+        let original = "@book{A,\n  title = {T},\n}\n";
+        std::fs::write(&p, original).unwrap();
+        let _ = std::fs::remove_file(p.with_extension("bib.bak"));
+
+        apply(&p, "A", "flat/a.pdf").unwrap();
+
+        let bak = p.with_extension("bib.bak");
+        assert!(bak.exists(), "no backup written");
+        assert_eq!(
+            std::fs::read_to_string(&bak).unwrap(),
+            original,
+            "backup does not hold the pre-edit file"
+        );
+        // And the real file did change.
+        let now = std::fs::read_to_string(&p).unwrap();
+        assert!(now.contains("flat/a.pdf"));
+    }
+
+    #[test]
+    fn no_backup_when_the_edit_is_refused() {
+        let p = std::env::temp_dir().join("backup_refused.bib");
+        std::fs::write(&p, "@book{A,\n  title = {T},\n  file = {keep.pdf},\n}\n").unwrap();
+        let _ = std::fs::remove_file(p.with_extension("bib.bak"));
+        assert!(apply(&p, "A", "other.pdf").is_err());
+        assert!(!p.with_extension("bib.bak").exists(), "backup made on a refusal");
     }
 }

@@ -217,8 +217,12 @@ fn main() -> Result<()> {
         PathBuf::from(s)
     };
     // Reserve keys from the output file itself when it already exists.
+    // `backfill` must not inherit the scan fallback: it would edit the scan's
+    // own output while believing it had the curated bibliography.
     let bib = cli.bib.clone().or_else(|| {
-        if output.exists() {
+        if cli.cmd.as_ref().map(|c| matches!(c, Cmd::Backfill { .. })).unwrap_or(false) {
+            None
+        } else if output.exists() {
             Some(output.clone())
         } else {
             None
@@ -384,10 +388,23 @@ fn backfill_cmd(c: &Ctx, yes_at: u8, dry_run: bool) -> Result<()> {
         }
     }
 
-    let bib = c.bib.clone().unwrap_or_else(|| c.output.clone());
+    // Never silently fall back to the scan's own output: `backfill` is about
+    // the curated bibliography, and defaulting to check.bib finds no path-less
+    // entries and reports a clean result, which reads like success.
+    let bib = c.bib.clone().ok_or_else(|| {
+        anyhow::anyhow!(
+            "backfill needs the curated bibliography: pass --bib /path/to/biblio.bib"
+        )
+    })?;
+    if !bib.exists() {
+        anyhow::bail!("{} does not exist", bib.display());
+    }
     let props = backfill::propose(&bib, &queued);
     if props.is_empty() {
-        println!("no proposals — every queued document looks unrelated to the path-less entries");
+        println!(
+            "no proposals — every queued document looks unrelated to the path-less entries in {}",
+            bib.display()
+        );
         return Ok(());
     }
     println!(
@@ -395,6 +412,12 @@ fn backfill_cmd(c: &Ctx, yes_at: u8, dry_run: bool) -> Result<()> {
         props.len(),
         bib.display()
     );
+    if !dry_run && backfill::git_dirty(&bib) {
+        println!(
+            "note: {} has uncommitted changes; a .bib.bak is written before each edit\n",
+            bib.display()
+        );
+    }
 
     let mut applied = 0usize;
     let mut skipped = 0usize;
