@@ -223,6 +223,44 @@ Enable it with `--ignore FILE` or `BIBLIO_IGNORE=FILE`; on NixOS set
 (`ignoring 2 path(s) per the ignore list`) so the file never silently hides
 more than you expect.
 
+### Backfilling missing `file` fields
+
+A curated entry typed in by hand often has no `file` field, so its document
+looks uncurated to the review queue and keeps coming back. `backfill` proposes
+the link:
+
+```bash
+biblio-extractor /mnt/drive/docs ./check.bib \
+  --bib /home/caiog/proj/acad/bibliografia/biblio.bib backfill --dry-run
+```
+
+It matches queued documents against entries lacking a `file` on **author
+surname + title similarity**, and shows each proposal with its reasons:
+
+```
+[1/73] score 95  (auto)
+   document : The Book of Why: The New Science of Cause and Effect
+   entry    : BookOfWhy2018 — The Book of Why: A new Science of Cause and Effect
+   attach   : calibre/Judea_Pearl/The_Book_of_Why_ca…-Judea_Pearl.mobi
+   · author “mackenzie” matches
+   · titles ~100% alike
+   · shares ["book", "science", "cause", "effect"]
+```
+
+| flag | meaning |
+|---|---|
+| `--dry-run` | show proposals, write nothing |
+| `--yes-at N` | accept everything scoring N+ without asking (default 92) |
+
+Everything below the threshold is asked one at a time; answering anything but
+`y` leaves the entry untouched. A proposal is refused outright if the entry
+already has a *different* `file`, so a mistaken merge cannot overwrite real
+data.
+
+The score is a prompt for your judgement, not a verdict: a thesis and the book
+later published from it share an author and often a title, and only you can tell
+them apart.
+
 ## What it produces
 
 Every entry is stamped so it is never mistaken for hand-curated work. With the

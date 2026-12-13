@@ -7,6 +7,7 @@
 //!   4. online resolution              (resolve: Crossref / OpenLibrary)
 //!   5. OCR, only when 1-4 gave nothing (extract)
 
+mod backfill;
 mod bibtex;
 mod citekey;
 mod doc;
@@ -146,6 +147,16 @@ enum Cmd {
         #[arg(long)]
         bib: Option<PathBuf>,
     },
+    /// Propose `file` fields for curated entries that have none, so their
+    /// documents stop appearing in the review queue
+    Backfill {
+        /// Accept every proposal at or above this score without asking
+        #[arg(long, default_value_t = 92)]
+        yes_at: u8,
+        /// Only show proposals, change nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Dump extracted text (for debugging heuristics)
     DumpText,
     /// Score the heuristics across a sample and report fill rates
@@ -270,6 +281,7 @@ fn main() -> Result<()> {
             )?;
             serve::run(cfg)
         }
+        Cmd::Backfill { yes_at, dry_run } => backfill_cmd(&ctx, *yes_at, *dry_run),
         Cmd::DumpText => dump_text(&ctx),
         Cmd::Evaluate => evaluate(&ctx),
     }
@@ -341,6 +353,102 @@ fn evaluate(c: &Ctx) -> Result<()> {
     let limit = c.limit.unwrap_or(200);
     let mut out = std::io::stdout();
     evaluate::run(&c.root, limit, &mut out)
+}
+
+/// Interactive `backfill`: propose `file` links for path-less curated entries.
+///
+/// Reads the queue from the workdir, asks `backfill::propose` what it thinks,
+/// then walks the proposals one at a time. Nothing is written without a `y`
+/// (or a score at or above `--yes-at`), because a wrong merge attaches a
+/// citation to the wrong document and is easy to miss later.
+fn backfill_cmd(c: &Ctx, yes_at: u8, dry_run: bool) -> Result<()> {
+    let p = c.workdir.join("entries.jsonl");
+    if !p.exists() {
+        anyhow::bail!(
+            "no entries at {} — run `scan` first, or point --workdir at an existing run",
+            p.display()
+        );
+    }
+    let mut queued: Vec<(String, String, String)> = Vec::new();
+    for line in std::fs::read_to_string(&p)?.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Ok(e) = serde_json::from_str::<bibtex::Entry>(line) {
+            let Some(file) = e.get("file") else { continue };
+            queued.push((
+                file.to_string(),
+                e.get("title").unwrap_or("").to_string(),
+                e.get("author").or_else(|| e.get("editor")).unwrap_or("").to_string(),
+            ));
+        }
+    }
+
+    let bib = c.bib.clone().unwrap_or_else(|| c.output.clone());
+    let props = backfill::propose(&bib, &queued);
+    if props.is_empty() {
+        println!("no proposals — every queued document looks unrelated to the path-less entries");
+        return Ok(());
+    }
+    println!(
+        "{} proposal(s) against {}\n",
+        props.len(),
+        bib.display()
+    );
+
+    let mut applied = 0usize;
+    let mut skipped = 0usize;
+    for (n, pr) in props.iter().enumerate() {
+        let auto = pr.score >= yes_at;
+        println!(
+            "[{}/{}] score {}  {}\n   document : {}\n   entry    : {} — {}\n   attach   : {}",
+            n + 1,
+            props.len(),
+            pr.score,
+            if auto { "(auto)" } else { "" },
+            pr.doc_title,
+            pr.key,
+            pr.bib_title,
+            pr.file
+        );
+        for r in &pr.reasons {
+            println!("   · {r}");
+        }
+        let accept = if dry_run {
+            false
+        } else if auto {
+            true
+        } else {
+            use std::io::Write;
+            print!("   attach? [y/N] ");
+            std::io::stdout().flush().ok();
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+        };
+
+        if !accept {
+            skipped += 1;
+            if !dry_run {
+                println!();
+            }
+            continue;
+        }
+        match backfill::apply(&bib, &pr.key, &pr.file) {
+            Ok(()) => {
+                applied += 1;
+                println!("   attached to {}\n", pr.key);
+            }
+            Err(e) => println!("   not applied: {e:#}\n"),
+        }
+    }
+
+    if dry_run {
+        println!("\ndry run: {} proposal(s) shown, nothing written", props.len());
+    } else {
+        println!("\n{applied} attached, {skipped} skipped");
+    }
+    Ok(())
 }
 
 fn dump_text(c: &Ctx) -> Result<()> {

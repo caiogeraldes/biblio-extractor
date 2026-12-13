@@ -863,3 +863,4 @@ mod passing_tests {
         assert!(collect(&opts).is_ok());
     }
 }
+
